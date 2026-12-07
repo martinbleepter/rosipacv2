@@ -1685,4 +1685,230 @@ function renderProfileStats(){
 }
 
 $('#prof-avatar-pick').onclick = () => pickImage('gallery', url => {
-  currentUser.
+  currentUser.avatar = url;
+  persistCurrentUser();
+  syncAvatarUI();
+  toast('Profile photo updated');
+});
+
+$('#hd-avatar').onclick = () => switchView('profile');
+
+$('#m-edit-name').onclick = () => {
+  openDialog({
+    title:'Change username',
+    body:`<input id="dlg-name" type="text" value="${esc(currentUser.name)}" autocapitalize="none" spellcheck="false" style="width:100%;padding:14px 16px;border-radius:16px;border:1.6px solid rgba(3,0,39,.1);background:rgba(255,255,255,.8);font-family:inherit;font-size:14px;outline:none;margin-bottom:4px">`,
+    actions:[
+      {label:'Save', cls:'btn', onClick: () => {
+        const v = ($('#dlg-name')?.value || '').trim();
+        if(!USERNAME_RE.test(v)) return toast('Username: 3–20 letters, numbers or _');
+        const taken = loadUsers().some(u =>
+          u.id !== currentUser.id && String(u.name).toLowerCase() === v.toLowerCase()
+        );
+        if(taken) return toast('That username is taken');
+        currentUser.name = v;
+        persistCurrentUser();
+        syncAvatarUI();
+        closeModal();
+        toast('Username updated');
+      }},
+      {label:'Cancel', cls:'btn ghost', onClick: closeModal}
+    ]
+  });
+};
+
+$('#m-logout').onclick = () => {
+  openDialog({
+    title:'Log out of ROSIPAC?',
+    body:'Your inventory stays saved on this device.',
+    actions:[
+      {label:'Log out', cls:'btn danger', onClick:() => { closeModal(); logout(); }},
+      {label:'Cancel', cls:'btn ghost', onClick:closeModal}
+    ]
+  });
+};
+
+/* ───────────── EXPORT ───────────── */
+$('#m-export').onclick = async () => {
+  if(!itemsCache.length) return toast('Nothing to export yet');
+  const data = {
+    app:'ROSIPAC', version:1, exportedAt:new Date().toISOString(),
+    user:{ name:currentUser.name },
+    items: itemsCache.map(it => ({
+      name: it.name, quantity: it.qty,
+      createdAt: new Date(it.createdAt).toISOString(),
+      image: it.image || null,
+      voiceNotes: (it.clips || []).map(c => ({ seconds:c.secs, data:c.data })),
+      history: it.log || []
+    }))
+  };
+  const blob = new Blob([JSON.stringify(data, null, 2)], {type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `rosipac-${new Date().toISOString().slice(0,10)}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url), 4000);
+  toast('Exported as JSON');
+};
+
+/* ───────────── SHARE LINK ───────────── */
+$('#m-share').onclick = async () => {
+  if(!itemsCache.length) return toast('Nothing to share yet');
+
+  openDialog({ title:'Building link…', body:'Packing your inventory.', actions:[] });
+
+  const base = location.href.split('#')[0];
+
+  const withThumbs = {
+    v:1, u:currentUser.name, d:Date.now(),
+    i: await Promise.all(itemsCache.map(async it => ({
+      n: it.name, q: it.qty, t: it.createdAt,
+      img: it.image ? await shrinkDataURL(it.image, 72, 0.35) : null
+    })))
+  };
+
+  let b64 = enc64(JSON.stringify(withThumbs));
+  let link = base + '#share=' + b64;
+  let note = 'Includes item photos.';
+
+  if(link.length > 30000){
+    const plain = {
+      v:1, u:currentUser.name, d:Date.now(),
+      i: itemsCache.map(it => ({n:it.name, q:it.qty, t:it.createdAt}))
+    };
+    b64 = enc64(JSON.stringify(plain));
+    link = base + '#share=' + b64;
+    note = 'Text only (photos were too large for a link).';
+  }
+
+  closeModal();
+  openDialog({
+    title:'Shareable link ready',
+    body:`${note} Anyone with this link can import your inventory.<div class="linkbox">${esc(link)}</div>`,
+    actions:[
+      {label:'Copy link', cls:'btn', onClick: async () => {
+          try{ await navigator.clipboard.writeText(link); toast('Link copied'); }
+          catch(e){ toast('Long-press the link to copy'); }
+        }},
+      {label:'Share via…', cls:'btn ghost', onClick: async () => {
+          if(navigator.share){
+            try{ await navigator.share({title:'ROSIPAC inventory', text:'My ROSIPAC inventory', url:link}); }
+            catch(e){}
+          }else{ toast('Sharing not supported — copy instead'); }
+        }},
+      {label:'Close', cls:'btn ghost', onClick:closeModal}
+    ]
+  });
+};
+
+/* ───────────── IMPORT FROM LINK ───────────── */
+let pendingShare = null;
+
+function checkShareHash(){
+  if(!location.hash.startsWith('#share=')) return;
+  try{
+    const payload = JSON.parse(dec64(location.hash.slice(7)));
+    if(payload && payload.i && Array.isArray(payload.i)){
+      pendingShare = payload;
+    }
+  }catch(e){ /* ignore malformed */ }
+  history.replaceState(null, '', location.pathname + location.search);
+}
+
+function offerImport(payload){
+  pendingShare = null;
+  const n = payload.i.length;
+  openDialog({
+    title:'Import shared inventory',
+    body:`<b>${esc(payload.u || 'Someone')}</b> shared <b>${n}</b> item${n===1?'':'s'} with you. Add them to your inventory?`,
+    actions:[
+      {label:'Import items', cls:'btn', onClick: async () => {
+        closeModal();
+        const now = Date.now();
+        for(const it of payload.i){
+          await idbPut({
+            id: uid(),
+            userId: currentUser.id,
+            name: String(it.n || 'Untitled'),
+            qty: Math.max(0, parseInt(it.q,10) || 0),
+            image: it.img || null,
+            clips: [],
+            createdAt: it.t || now,
+            updatedAt: now,
+            log: [{ts: now, type:'add', qty: Math.max(0, parseInt(it.q,10)||0)}]
+          });
+        }
+        await refreshAll();
+        switchView('home');
+        toast(`Imported ${n} item${n===1?'':'s'}`);
+      }},
+      {label:'Not now', cls:'btn ghost', onClick:closeModal}
+    ]
+  });
+}
+
+/* ───────────── MODALS ───────────── */
+let modalOpen = false;
+
+function openModal(html, position){
+  const root = $('#modal-root');
+  root.innerHTML = `<div class="backdrop ${position==='center'?'center':''}" id="backdrop">${html}</div>`;
+  modalOpen = true;
+  const bd = $('#backdrop');
+  if(bd) bd.addEventListener('click', e => { if(e.target === bd) closeModal(); });
+}
+
+function openDialog({title, body, actions}){
+  const acts = (actions || []).map((a,i) => `<button class="${a.cls || 'btn'}" data-dlg="${i}">${a.label}</button>`).join('');
+  openModal(`
+    <div class="dialog">
+      <h3>${title}</h3>
+      <div style="font-size:13px;color:rgba(3,0,39,.55);line-height:1.55;margin-bottom:18px">${body}</div>
+      <div class="d-actions">${acts}</div>
+    </div>
+  `, 'center');
+
+  (actions || []).forEach((a,i) => {
+    const btn = document.querySelector(`[data-dlg="${i}"]`);
+    if(btn) btn.onclick = a.onClick;
+  });
+}
+
+function closeModal(){
+  if(!modalOpen) return;
+  cancelRecording();
+  $('#modal-root').innerHTML = '';
+  modalOpen = false;
+}
+
+/* ───────────── BOOT ───────────── */
+function boot(){
+  bindFileInputs();
+  checkShareHash();
+
+  const sid = localStorage.getItem(LS_SESSION);
+  if(sid){
+    const u = loadUsers().find(x => x.id === sid);
+    if(u){
+      currentUser = u;
+      if(!u.onboarded){
+        openSetup();
+      }else{
+        showScreen('screen-main');
+        refreshAll().then(()=>switchView('home'));
+        if(pendingShare) offerImport(pendingShare);
+      }
+      return;
+    }
+  }
+  showScreen('screen-auth');
+}
+
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+boot();
+
+})();
+</script>
+</body>
+</html>
